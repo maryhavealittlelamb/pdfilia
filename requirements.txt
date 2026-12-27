@@ -3,3 +3,4 @@ img2pdf
 Pillow
 pypdf
 pdf2docx
+cryptography

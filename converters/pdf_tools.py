@@ -77,3 +77,23 @@ def compress(path, output, quality=60):
     if Path(output).stat().st_size >= len(original):
         Path(output).write_bytes(original)  # never hand back a bigger file
     return len(original), Path(output).stat().st_size
+
+
+def protect(path, password, output) -> Path:
+    if not password:
+        raise ValueError("Enter a password.")
+    writer = PdfWriter()
+    writer.append(_open(path))
+    writer.encrypt(password, algorithm="AES-256")
+    return _save(writer, output)
+
+
+def unlock(path, password, output) -> Path:
+    reader = PdfReader(path)
+    if not reader.is_encrypted:
+        raise ValueError("This PDF has no password.")
+    if not reader.decrypt(password):
+        raise ValueError("That password is not correct.")
+    writer = PdfWriter()
+    writer.append(reader)
+    return _save(writer, output)

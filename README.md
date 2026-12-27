@@ -2,7 +2,13 @@
 
 A desktop file converter built with Python and PySide6.
 
+![Home screen](docs/home.png)
+![Page previews](docs/split.png)
+
 ## Features
+- Page previews for Split and Rotate
+- PDF to PNG or JPG images
+- Add or remove a PDF password
 - Images to PDF, with page size, orientation and margins
 - Merge, split, rotate and compress PDFs
 - PDF to Word

@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
     QDesktopServices, QFont, QFontDatabase, QIcon, QImageReader,
-    QKeySequence, QPixmap, QShortcut,
+    QKeySequence, QPixmap, QShortcut, QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from converters import documents, pdf_tools
 from converters.images_to_pdf import SUPPORTED, images_to_pdf
 from icons import icon
+from previews import open_pdf, pdf_to_images, render
 
 APP_NAME = "PDFilia"
 ASSETS = Path(__file__).parent / "assets"
@@ -126,7 +127,13 @@ class FileList(QListWidget):
             self.clear()
             paths = paths[:1]
         for path in paths:
-            if self.thumbnails:
+            if self.thumbnails and path.lower().endswith(".pdf"):
+                try:
+                    picture = QIcon(QPixmap.fromImage(
+                        render(open_pdf(path), 0, 240)))
+                except ValueError:
+                    picture = icon("lock")
+            elif self.thumbnails:
                 reader = QImageReader(path)
                 reader.setAutoTransform(True)
                 size = reader.size()
@@ -236,7 +243,7 @@ class ToolPage(QWidget):
         self.side.addWidget(self.run_button)
 
         body = QHBoxLayout()
-        body.addWidget(self.files, 1)
+        body.addWidget(self.build_body(), 1)
         body.addWidget(panel)
 
         self.status = label("", "muted")
@@ -250,6 +257,9 @@ class ToolPage(QWidget):
 
     def add_options(self):
         pass
+
+    def build_body(self):
+        return self.files
 
     def add_choice(self, text, choices):
         box = QComboBox()
@@ -364,16 +374,74 @@ class ImagesPage(ToolPage):
 class MergePage(ToolPage):
     title, action_text = "Merge PDF", "Merge PDFs"
     default_name, hint = "merged.pdf", "Drag to change the order."
-    minimum = 2
+    minimum, thumbnails = 2, True
 
     def convert(self, paths, output):
         pdf_tools.merge(paths, output)
 
 
-class SplitPage(ToolPage):
+PREVIEW_LIMIT = 100
+
+
+def page_icon(picture):
+    """Keep the page its true colors when selected."""
+    result = QIcon(picture)
+    result.addPixmap(picture, QIcon.Selected)
+    return result
+
+
+class PreviewPage(ToolPage):
+    """A single-PDF tool that shows its pages once a file is added."""
+
+    single = True
+
+    def __init__(self):
+        self.grid = None
+        super().__init__()
+
+    def build_body(self):
+        self.grid = QListWidget()
+        self.grid.setViewMode(QListView.IconMode)
+        self.grid.setMovement(QListView.Static)
+        self.grid.setResizeMode(QListView.Adjust)
+        self.grid.setIconSize(QSize(130, 130))
+        self.grid.setGridSize(QSize(150, 170))
+        self.grid.setSelectionMode(QAbstractItemView.MultiSelection)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.files)
+        self.stack.addWidget(self.grid)
+        self.files.changed.connect(self.load_pages)
+        return self.stack
+
+    def load_pages(self):
+        self.grid.clear()
+        self.pictures = []
+        self.stack.setCurrentWidget(self.files)
+        if not self.files.count():
+            return
+        try:
+            document = open_pdf(self.files.paths()[0])
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+        for index in range(min(document.pageCount(), PREVIEW_LIMIT)):
+            picture = QPixmap.fromImage(render(document, index, 260))
+            self.pictures.append(picture)
+            self.grid.addItem(
+                QListWidgetItem(page_icon(picture), f"Page {index + 1}"))
+        if document.pageCount() > PREVIEW_LIMIT:
+            self.status.setText(f"Showing the first {PREVIEW_LIMIT} pages.")
+        self.stack.setCurrentWidget(self.grid)
+
+
+class SplitPage(PreviewPage):
     title, action_text = "Split PDF", "Extract pages"
-    default_name, single = "pages.pdf", True
-    hint = "Enter the pages you want to keep."
+    default_name = "pages.pdf"
+    hint = "Click the pages you want to keep."
+
+    def __init__(self):
+        super().__init__()
+        self.grid.itemSelectionChanged.connect(self.selection_to_text)
 
     def add_options(self):
         self.pages = QLineEdit()
@@ -381,22 +449,114 @@ class SplitPage(ToolPage):
         self.side.addWidget(label("Pages (blank = all)"))
         self.side.addWidget(self.pages)
 
+    def load_pages(self):
+        self.pages.clear()
+        super().load_pages()
+
+    def selection_to_text(self):
+        rows = sorted(i.row() for i in self.grid.selectedIndexes())
+        ranges = []
+        for page in (row + 1 for row in rows):
+            if ranges and page == ranges[-1][1] + 1:
+                ranges[-1][1] = page
+            else:
+                ranges.append([page, page])
+        self.pages.setText(", ".join(
+            str(a) if a == b else f"{a}-{b}" for a, b in ranges))
+
     def convert(self, paths, output):
         pdf_tools.extract(paths[0], self.pages.text(), output)
 
 
-class RotatePage(ToolPage):
+class RotatePage(PreviewPage):
     title, action_text = "Rotate PDF", "Rotate PDF"
-    default_name, single = "rotated.pdf", True
-    hint = "Every page will be rotated."
+    default_name = "rotated.pdf"
+    hint = "The preview shows how every page will turn."
+
+    def __init__(self):
+        super().__init__()
+        self.grid.setSelectionMode(QAbstractItemView.NoSelection)
+        self.turn.currentIndexChanged.connect(self.show_rotation)
 
     def add_options(self):
         self.turn = self.add_choice(
             "Rotation", ["90° clockwise", "180°", "90° counterclockwise"])
 
+    def degrees(self):
+        return (90, 180, 270)[self.turn.currentIndex()]
+
+    def load_pages(self):
+        super().load_pages()
+        self.show_rotation()
+
+    def show_rotation(self):
+        turn = QTransform().rotate(self.degrees())
+        for row, picture in enumerate(self.pictures):
+            self.grid.item(row).setIcon(page_icon(picture.transformed(turn)))
+
     def convert(self, paths, output):
-        degrees = (90, 180, 270)[self.turn.currentIndex()]
-        pdf_tools.rotate(paths[0], degrees, output)
+        pdf_tools.rotate(paths[0], self.degrees(), output)
+
+
+class PdfImagesPage(ToolPage):
+    title, action_text = "PDF to Images", "Convert to images"
+    default_name, single, output_type = "pdf-pages", True, ""
+    hint = "Each page is saved as a picture in a new folder."
+
+    def add_options(self):
+        self.kind = self.add_choice("Image type", ["PNG", "JPG"])
+        self.quality = self.add_choice("Resolution", ["150 dpi", "300 dpi"])
+
+    def convert(self, paths, output):
+        total = pdf_to_images(
+            paths[0], output, self.kind.currentText().lower(),
+            int(self.quality.currentText().split()[0]))
+        return f"{total} image(s) saved."
+
+
+class PasswordPage(ToolPage):
+    single = True
+
+    def add_options(self):
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.Password)
+        self.side.addWidget(label("Password"))
+        self.side.addWidget(self.password)
+
+    def done(self, output):
+        super().done(output)
+        self.password.clear()
+
+
+class ProtectPage(PasswordPage):
+    title, action_text = "Protect PDF", "Add password"
+    default_name = "protected.pdf"
+    hint = "Keep the password safe. It cannot be recovered here."
+
+    def add_options(self):
+        super().add_options()
+        self.again = QLineEdit()
+        self.again.setEchoMode(QLineEdit.Password)
+        self.side.addWidget(label("Type it again"))
+        self.side.addWidget(self.again)
+
+    def convert(self, paths, output):
+        if self.password.text() != self.again.text():
+            raise ValueError("The two passwords do not match.")
+        pdf_tools.protect(paths[0], self.password.text(), output)
+
+    def done(self, output):
+        super().done(output)
+        self.again.clear()
+
+
+class UnlockPage(PasswordPage):
+    title, action_text = "Unlock PDF", "Remove password"
+    default_name = "unlocked.pdf"
+    hint = "Enter the password you already know."
+
+    def convert(self, paths, output):
+        pdf_tools.unlock(paths[0], self.password.text(), output)
 
 
 class WordPage(ToolPage):
@@ -446,6 +606,9 @@ TOOLS = [
     ("merge", "Merge PDF", "Join several PDFs", MergePage),
     ("split", "Split PDF", "Extract selected pages", SplitPage),
     ("rotate", "Rotate PDF", "Fix sideways pages", RotatePage),
+    ("images", "PDF to Images", "Save pages as pictures", PdfImagesPage),
+    ("lock", "Protect PDF", "Add a password", ProtectPage),
+    ("unlock", "Unlock PDF", "Remove a known password", UnlockPage),
     ("word", "PDF to Word", "Make a PDF editable", WordPage),
     ("slides", "PowerPoint to PDF", "Share slides anywhere", SlidesPage),
     ("office", "Office to PDF", "Word, Excel and more", OfficePage),
