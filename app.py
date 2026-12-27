@@ -1,9 +1,10 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
-    QDesktopServices, QIcon, QImageReader, QKeySequence, QPixmap, QShortcut,
+    QDesktopServices, QFont, QFontDatabase, QIcon, QImageReader,
+    QKeySequence, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame,
@@ -12,23 +13,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from converters import pdf_tools
+from converters import documents, pdf_tools
 from converters.images_to_pdf import SUPPORTED, images_to_pdf
 from icons import icon
 
+APP_NAME = "PDFilia"
+ASSETS = Path(__file__).parent / "assets"
+
 STYLE = """
-QWidget { background: #f5f6fb; color: #1f2333; font-size: 14px; }
+QWidget { font-family: 'Atkinson Hyperlegible'; background: #f9f7f7; color: #1f2333; font-size: 14px; }
 QLabel { background: transparent; }
 QLabel#title { font-size: 28px; font-weight: 700; }
 QLabel#section { font-size: 13px; font-weight: 700; color: #6b7085; }
 QLabel#muted { color: #6b7085; }
 QPushButton { background: white; border: 1px solid #d9dbe8;
               border-radius: 8px; padding: 9px 14px; }
-QPushButton:hover { border-color: #5b5bd6; }
-QPushButton#primary { background: #5b5bd6; color: white; border: none;
+QPushButton:hover { border-color: #d32f2f; }
+QPushButton#primary { background: #d32f2f; color: white; border: none;
                       font-size: 16px; font-weight: 600; padding: 13px; }
-QPushButton#primary:hover { background: #4a4ac2; }
-QPushButton#primary:disabled { background: #c3c4e8; }
+QPushButton#primary:hover { background: #b71c1c; }
+QPushButton#primary:disabled { background: #eab4b4; }
 QPushButton#card { text-align: left; padding: 0; border-radius: 14px; }
 QPushButton#card:disabled { background: #eceef5; }
 QPushButton#card QLabel#name { font-size: 16px; font-weight: 600; }
@@ -39,10 +43,14 @@ QLineEdit { background: white; border: 1px solid #d9dbe8;
             border-radius: 8px; padding: 8px; }
 QComboBox { background: white; padding: 6px; }
 QComboBox:disabled { color: #9a9db0; }
-QListWidget { background: white; border: 2px dashed #b9bbe6;
+QListWidget { background: white; border: 2px dashed #e8b4b4;
               border-radius: 14px; padding: 10px; }
 QListWidget::item { padding: 6px; }
-QListWidget::item:selected { background: #e6e6fb; color: #1f2333;
+QPushButton#drop { background: transparent; border: none; }
+QPushButton#drop QLabel#pill { background: #d32f2f; color: white;
+    border-radius: 8px; padding: 10px 22px; font-weight: 700; }
+QLabel#brand { font-size: 30px; font-weight: 700; }
+QListWidget::item:selected { background: #fbe4e4; color: #1f2333;
                              border-radius: 8px; }
 """
 
@@ -67,6 +75,7 @@ class FileList(QListWidget):
     """Accepts dropped files. Thumbnails for images, rows for PDFs."""
 
     changed = Signal()
+    browse_requested = Signal()
 
     def __init__(self, extensions, thumbnails=False, single=False):
         super().__init__()
@@ -85,6 +94,30 @@ class FileList(QListWidget):
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
+
+        self.empty = QPushButton(self.viewport())
+        self.empty.setObjectName("drop")
+        self.empty.setCursor(Qt.PointingHandCursor)
+        self.empty.setAccessibleName("Browse files")
+        self.empty.clicked.connect(
+            lambda _=False: self.browse_requested.emit())
+        inner = QVBoxLayout(self.empty)
+        inner.setAlignment(Qt.AlignCenter)
+        picture = QLabel()
+        picture.setPixmap(icon("folder", size=112).pixmap(56, 56))
+        for child in (picture, label("Drag and drop files here", "name"),
+                      label("or click anywhere in this box", "muted"),
+                      label("Browse files", "pill")):
+            child.setAttribute(Qt.WA_TransparentForMouseEvents)
+            inner.addWidget(child, 0, Qt.AlignHCenter)
+            if isinstance(child, QLabel):
+                child.setWordWrap(False)
+        self.changed.connect(
+            lambda: self.empty.setVisible(self.count() == 0))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.empty.setGeometry(self.viewport().rect())
 
     def add_paths(self, paths):
         paths = [str(p) for p in paths
@@ -164,11 +197,14 @@ class ToolPage(QWidget):
     extensions = (".pdf",)
     thumbnails = single = False
     minimum = 1
+    output_type = ".pdf"
 
     def __init__(self):
         super().__init__()
         self.files = FileList(self.extensions, self.thumbnails, self.single)
         self.files.changed.connect(self.refresh)
+        self.files.browse_requested.connect(self.browse)
+        self.worker = None
         QShortcut(QKeySequence.Delete, self.files, self.files.remove_selected)
 
         top = QHBoxLayout()
@@ -228,7 +264,7 @@ class ToolPage(QWidget):
     def refresh(self):
         count = self.files.count()
         self.status.setText(f"{count} file(s) ready. {self.hint}" if count
-                            else "Drop files into the box or use the button.")
+                            else "Add a file to get started.")
         self.run_button.setEnabled(count >= self.minimum)
 
     def browse(self):
@@ -253,23 +289,55 @@ class ToolPage(QWidget):
                 self, "Missing info",
                 "Choose an existing folder and enter a file name.")
             return
-        if not name.lower().endswith(".pdf"):
-            name += ".pdf"
+        if not name.lower().endswith(self.output_type):
+            name = Path(name).stem + self.output_type
         output = folder / name
+        paths = self.files.paths()
+        if any(output.resolve() == Path(p).resolve() for p in paths):
+            QMessageBox.warning(
+                self, "Choose another name",
+                "The new file cannot replace a file you are converting.")
+            return
         if output.exists() and QMessageBox.question(
                 self, "Replace file?",
                 f"{name} already exists. Replace it?") != QMessageBox.Yes:
             return
-        try:
-            self.convert(self.files.paths(), output)
-        except Exception as error:  # show any failure to the user
-            QMessageBox.critical(self, "Something went wrong", str(error))
+        # Convert in the background so the window stays responsive.
+        self.worker = Worker(lambda: self.convert(paths, output))
+        self.worker.finished.connect(lambda: self.done(output))
+        self.setEnabled(False)
+        self.status.setText("Working... this can take a while.")
+        self.worker.start()
+
+    def done(self, output):
+        self.setEnabled(True)
+        error, note = self.worker.error, self.worker.note
+        self.worker = None
+        if error:
+            self.status.setText("Conversion failed.")
+            QMessageBox.critical(self, "Something went wrong", error)
             return
         self.status.setText(f"Saved to {output}")
+        message = f"Saved to {output}"
+        if note:
+            message += f"\n{note}"
         if QMessageBox.question(
                 self, "Done",
-                f"Saved to {output}\n\nOpen it now?") == QMessageBox.Yes:
+                message + "\n\nOpen it now?") == QMessageBox.Yes:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(output)))
+
+
+class Worker(QThread):
+    def __init__(self, task):
+        super().__init__()
+        self.task, self.error, self.note = task, "", ""
+
+    def run(self):
+        try:
+            result = self.task()
+            self.note = result if isinstance(result, str) else ""
+        except Exception as error:  # show any failure to the user
+            self.error = str(error) or type(error).__name__
 
 
 class ImagesPage(ToolPage):
@@ -331,14 +399,57 @@ class RotatePage(ToolPage):
         pdf_tools.rotate(paths[0], degrees, output)
 
 
+class WordPage(ToolPage):
+    title, action_text = "PDF to Word", "Convert to Word"
+    default_name, single, output_type = "document.docx", True, ".docx"
+    hint = "Complex layouts may need some fixing afterwards."
+
+    def convert(self, paths, output):
+        documents.pdf_to_word(paths[0], output)
+
+
+class OfficePage(ToolPage):
+    title, action_text = "Office to PDF", "Convert to PDF"
+    default_name, single = "document.pdf", True
+    extensions = documents.OFFICE_TYPES
+    hint = "Word, Excel and PowerPoint files work."
+
+    def convert(self, paths, output):
+        documents.office_to_pdf(paths[0], output)
+
+
+class SlidesPage(OfficePage):
+    title = "PowerPoint to PDF"
+    default_name, extensions = "slides.pdf", documents.SLIDE_TYPES
+    hint = "Each slide becomes a page."
+
+
+class CompressPage(ToolPage):
+    title, action_text = "Compress PDF", "Compress PDF"
+    default_name, single = "compressed.pdf", True
+    hint = "PDFs that are mostly text may not get much smaller."
+
+    def add_options(self):
+        self.level = self.add_choice(
+            "Compression", ["Balanced", "Smallest file", "Best quality"])
+
+    def convert(self, paths, output):
+        quality = (60, 35, 80)[self.level.currentIndex()]
+        old, new = pdf_tools.compress(paths[0], output, quality)
+        if new == old:
+            return "This file could not be made any smaller."
+        return f"{old / 1024:,.0f} KB to {new / 1024:,.0f} KB"
+
+
 TOOLS = [
     ("images", "Images to PDF", "Turn pictures into a PDF", ImagesPage),
     ("merge", "Merge PDF", "Join several PDFs", MergePage),
     ("split", "Split PDF", "Extract selected pages", SplitPage),
     ("rotate", "Rotate PDF", "Fix sideways pages", RotatePage),
-    ("word", "PDF to Word", "Coming soon", None),
-    ("office", "Office to PDF", "Coming soon", None),
-    ("compress", "Compress PDF", "Coming soon", None),
+    ("word", "PDF to Word", "Make a PDF editable", WordPage),
+    ("slides", "PowerPoint to PDF", "Share slides anywhere", SlidesPage),
+    ("office", "Office to PDF", "Word, Excel and more", OfficePage),
+    ("compress", "Compress PDF", "Make files smaller", CompressPage),
 ]
 
 
@@ -353,7 +464,7 @@ def card(icon_name, name, detail, ready):
     layout = QVBoxLayout(widget)
     layout.setContentsMargins(18, 16, 18, 16)
     picture = QLabel()
-    color = "#5b5bd6" if ready else "#a5a8ba"
+    color = "#d32f2f" if ready else "#a5a8ba"
     picture.setPixmap(icon(icon_name, color).pixmap(34, 34))
     for child in (picture, label(name, "name"), label(detail, "muted")):
         child.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -364,43 +475,57 @@ def card(icon_name, name, detail, ready):
 class MainWindow(QStackedWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PDF Converter")
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(QIcon(str(ASSETS / "logo.svg")))
         self.resize(960, 680)
 
         home = QWidget()
         layout = QVBoxLayout(home)
         layout.setContentsMargins(40, 32, 40, 32)
-        layout.addWidget(label("PDF Converter", "title"))
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(QIcon(str(ASSETS / "logo.svg")).pixmap(48, 48))
+        header.addWidget(logo)
+        header.addWidget(QLabel(APP_NAME, objectName="brand"))
+        header.addStretch()
+        layout.addLayout(header)
         layout.addWidget(label(
             "Your files stay on your computer. Choose a tool.", "muted"))
-        ready = QGridLayout()
-        soon = QGridLayout()
-        for grid in (ready, soon):
-            grid.setSpacing(16)
-            for column in range(4):
-                grid.setColumnStretch(column, 1)
+        grid = QGridLayout()
+        grid.setSpacing(16)
+        for column in range(4):
+            grid.setColumnStretch(column, 1)
         self.addWidget(home)
         self.pages = {}
-        for icon_name, name, detail, page_class in TOOLS:
-            tile = card(icon_name, name, detail, page_class is not None)
-            grid = ready if page_class else soon
-            grid.addWidget(tile, grid.count() // 4, grid.count() % 4)
-            if page_class:
-                page = self.pages[name] = page_class()
-                self.addWidget(page)
-                page.go_home.connect(lambda: self.setCurrentIndex(0))
-                tile.clicked.connect(
-                    lambda _=False, p=page: self.setCurrentWidget(p))
-        for heading, grid in (("TOOLS", ready), ("COMING SOON", soon)):
-            layout.addSpacing(20)
-            layout.addWidget(label(heading, "section"))
-            layout.addLayout(grid)
+        for index, (icon_name, name, detail, page_class) in enumerate(TOOLS):
+            tile = card(icon_name, name, detail, True)
+            grid.addWidget(tile, index // 4, index % 4)
+            page = self.pages[name] = page_class()
+            self.addWidget(page)
+            page.go_home.connect(lambda: self.setCurrentIndex(0))
+            tile.clicked.connect(
+                lambda _=False, p=page: self.setCurrentWidget(p))
+        layout.addSpacing(24)
+        layout.addLayout(grid)
         layout.addStretch()
+
+    def closeEvent(self, event):
+        if any(page.worker for page in self.pages.values()):
+            event.ignore()  # wait for the conversion to finish
+        else:
+            event.accept()
+
+
+def load_font(app):
+    for file in ASSETS.glob("*.ttf"):
+        QFontDatabase.addApplicationFont(str(file))
+    app.setFont(QFont("Atkinson Hyperlegible"))
 
 
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    load_font(app)
     app.setStyleSheet(STYLE)
     window = MainWindow()
     window.show()

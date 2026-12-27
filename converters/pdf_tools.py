@@ -58,3 +58,22 @@ def rotate(path, degrees, output) -> Path:
     for page in writer.pages:
         page.rotate(degrees)
     return _save(writer, output)
+
+
+def compress(path, output, quality=60):
+    """Shrink a PDF. Returns (old_size, new_size) in bytes."""
+    original = Path(path).read_bytes()
+    writer = PdfWriter()
+    writer.append(_open(path))
+    for page in writer.pages:
+        for image in page.images:
+            # Skip transparent and black-and-white images; they can break.
+            if image.image.mode in ("RGB", "L") and image.indirect_reference \
+                    and "/SMask" not in image.indirect_reference.get_object():
+                image.replace(image.image, quality=quality)
+        page.compress_content_streams()
+    writer.compress_identical_objects()
+    _save(writer, output)
+    if Path(output).stat().st_size >= len(original):
+        Path(output).write_bytes(original)  # never hand back a bigger file
+    return len(original), Path(output).stat().st_size

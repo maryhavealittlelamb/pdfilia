@@ -11,6 +11,7 @@ SHAPES = {
     "rotate": '<path d="M20 12a8 8 0 1 1-2.5-5.8M20 3v5h-5"/>',
     "word": '<path d="M6 3h8l5 5v13H6zM14 3v5h5M9 13h7M9 17h7"/>',
     "office": '<path d="M8 3h8l4 4v11H8zM16 3v4h4M4 7v14h11"/>',
+    "slides": '<path d="M3 4h18v12H3zM12 16v4M8 21h8M8 12V9M12 12V7M16 12v-2"/>',
     "compress": '<path d="M4 4l5 5M9 4v5H4M20 4l-5 5M15 4v5h5'
                 'M4 20l5-5M9 20v-5H4M20 20l-5-5M15 20v-5h5"/>',
     "back": '<path d="M19 12H5M11 6l-6 6 6 6"/>',
@@ -21,7 +22,7 @@ SHAPES = {
 }
 
 
-def icon(name, color="#5b5bd6", size=64):
+def icon(name, color="#d32f2f", size=64):
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
            f'fill="none" stroke="{color}" stroke-width="1.8" '
            f'stroke-linecap="round" stroke-linejoin="round">{SHAPES[name]}</svg>')
